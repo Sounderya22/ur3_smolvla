@@ -1,0 +1,29 @@
+# --- Datasets (live on the HF Hub, not in git) ---
+lerobot_data/
+
+# --- Training artifacts / checkpoints ---
+outputs/
+wandb/
+*.ckpt
+*.pth
+*.safetensors
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.vscode/
+
+# --- Scratch ---
+scratch/
+
+# --- Environments ---
+.venv/
+venv/
+
+# --- OS / editor cruft ---
+.DS_Store
+
+# --- Claude ---
+.claude
