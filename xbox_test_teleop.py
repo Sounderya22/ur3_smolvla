@@ -1,18 +1,28 @@
+import sys
+from pathlib import Path
+
+# --- Make the cam_planner_ws helpers importable from this folder ---------------
+# robotiq_gripper.py, the xbox/ package and config.yaml live there.
+DEPS_DIR = Path("/home/raaslab/cam_planner_ws")
+for cand in (Path(__file__).parent, DEPS_DIR):
+    if str(cand) not in sys.path:
+        sys.path.insert(0, str(cand))
+
 import rtde_control
 import rtde_receive
 from robotiq_gripper import RobotiqGripper
 import yaml
-from pathlib import Path
 import numpy as np
 import time
 import threading
-import sys
 import os
 import math
 from xbox.xbox_control import XboxController
 
 # Home joint angles (rad)
 HOME_JOINTS_RAD = [-1.016787354146139, -1.5029990312508126, -1.4058880805969238, -1.7803570232787074, 1.5725922584533691, 0.6078798770904541]
+GRIPPER_OPEN_POS = 3
+GRIPPER_CLOSED_POS = 240
 
 class UR3JoyControl:
     """
@@ -56,11 +66,11 @@ class UR3JoyControl:
         
         # Gripper state
         self.gripper_closed = False
-        self.prev_a_button = 0
-        self.gripper_pos = 3  # 3 is open, 249 is closed
+        self.prev_a = 0
+        self.prev_x = 0
+        self.gripper_pos = GRIPPER_OPEN_POS
         
         # Home trigger state
-        self.prev_y_button = 0
         self.home_trigger = False
         
         self.current_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -68,7 +78,6 @@ class UR3JoyControl:
         self.running = True
         
         # B button (Circular) logic
-        self.prev_b_button = 0
         self.circular_trigger = False
 
     def read_joystick(self):
@@ -80,8 +89,8 @@ class UR3JoyControl:
             action = np.zeros(7)
             
             # Left stick: X (forward/back), Y (left/right)
-            action[1] = self.joy.LeftJoystickY * self.step_size 
-            action[0] = -self.joy.LeftJoystickX * self.step_size  
+            action[1] = -self.joy.LeftJoystickY * self.step_size
+            action[0] = self.joy.LeftJoystickX * self.step_size
             
             # Triggers: Z (up/down)
             action[2] = (self.joy.RightTrigger - self.joy.LeftTrigger) * (0.5 * self.step_size)
@@ -90,29 +99,27 @@ class UR3JoyControl:
             action[5] = -self.joy.RightJoystickY * self.step_size * 2
             action[4] = self.joy.RightJoystickX * self.step_size * 2
             
-            # Gripper control: Hold A to close, Hold Y to open
-            if self.joy.A > 0.5:
-                self.gripper_pos = min(255, self.gripper_pos + 5)
+            # A: toggle gripper
+            a = self.joy.A
+            if a > 0.5 and self.prev_a <= 0.5:
+                self.gripper_closed = not self.gripper_closed
+                self.gripper_pos = GRIPPER_CLOSED_POS if self.gripper_closed else GRIPPER_OPEN_POS
                 if self.gripper:
                     self.gripper.move(self.gripper_pos, 255, 255)
-            elif self.joy.Y > 0.5:
-                self.gripper_pos = max(0, self.gripper_pos - 5)
-                if self.gripper:
-                    self.gripper.move(self.gripper_pos, 255, 255)
+                print(f"Gripper {'CLOSED' if self.gripper_closed else 'OPEN'}")
             
-            # Trigger Home on X button press (Top button)
-            curr_y = self.joy.X
-            if curr_y > 0.5 and self.prev_y_button <= 0.5:
+            # X: home
+            x = self.joy.X
+            if x > 0.5 and self.prev_x <= 0.5:
                 self.home_trigger = True
-                print("DEBUG: Y Press. Triggering Home Configuration.")
+                print("HOME triggered")
             
-            self.prev_y_button = curr_y
-            self.prev_a_button = self.joy.A
-            #self.prev_b_button = curr_b
+            self.prev_a = a
+            self.prev_x = x
             action[6] = self.gripper_pos
             
             self.current_action = action
-            time.sleep(0.01)
+            time.sleep(0.005)
 
     def circular_motion(self):
         """
@@ -136,6 +143,7 @@ class UR3JoyControl:
             target_ee[1] = center_y + radius * math.sin(angle)
             
             self.rtde_c.moveL(target_ee, 0.1, 0.2)
+            print("TCP position after movement:", np.round(self.rtde_r.getActualTCPPose(), 6))
             time.sleep(0.05)
         
         print("DEBUG: Circular Motion Complete.")
@@ -145,7 +153,7 @@ class UR3JoyControl:
         Continuously sends joystick input to move the UR robot.
         """
         print("Control loop started. Use Xbox controller to move the robot.")
-        print("Left Stick: Move X/Y, Triggers: Move Z, Right Stick: Rotate X/Y, Bumpers: SPIN Gripper, A: CLOSE Gripper, X: OPEN Gripper, Y: HOME, B: Exit")
+        print("Left Stick: Move X/Y, Triggers: Move Z, Right Stick: Rotate X/Y, Bumpers: SPIN Gripper, A: Toggle Gripper, X: HOME, B: Exit")
         
         try:
             while self.running:
@@ -154,6 +162,7 @@ class UR3JoyControl:
                     print("DEBUG: Executing Home Reset...")
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ(HOME_JOINTS_RAD, 0.5, 0.5)
+                    print("TCP position after movement:", np.round(self.rtde_r.getActualTCPPose(), 6))
                     self.home_trigger = False
                     self.circular_trigger = False
                     self.current_action = np.zeros(7)
@@ -174,6 +183,7 @@ class UR3JoyControl:
                     joints = self.rtde_r.getActualQ()
                     joints[5] += spin_delta
                     self.rtde_c.servoJ(joints, 0.1, 0.1, 0.02, 0.1, 100)
+                    # print("TCP position after movement:", np.round(self.rtde_r.getActualTCPPose(), 6))
                 else:
                     # 4. Standard Cartesian update
                     action = self.current_action
@@ -186,6 +196,7 @@ class UR3JoyControl:
                         # Use servoL for smooth continuous motion
                         # Parameters: pose, speed, accel, time, lookahead_time, gain
                         self.rtde_c.servoL(new_pose, 0.1, 0.1, 0.02, 0.1, 500)
+                        # print("TCP position after movement:", np.round(self.rtde_r.getActualTCPPose(), 6))
                 
                 time.sleep(0.02)  # 50Hz control loop
         except KeyboardInterrupt:
