@@ -55,6 +55,14 @@ import lerobot_compat
 lerobot_compat.apply()  # let resume/append work with datasets>=4.x (see module docstring)
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 import delta_transforms as dt  # shared state/action convention (train == inference)
+import functools
+from lerobot.common.datasets import video_utils as vu
+
+# lerobot 0.1.0 hardcodes vcodec='libsvtav1' (AV1) in encode_video_frames and
+# gives no way to pass it through create(). PyAV software-encoding AV1 in-process
+# is what made save_episode take minutes. Pin libx264 instead (~10x faster encode,
+# trains identically).
+vu.encode_video_frames = functools.partial(vu.encode_video_frames, vcodec="libx264")
 
 # ------------------------------------------------------------------------------
 # Configuration
@@ -129,6 +137,7 @@ class CameraManager:
 class UR3SmolVLACollect:
     def __init__(self, repo_id, task, root, resolution):
         self.task = task
+        self.task_slug = task.replace(" ", "_")[:30]
         h, w = resolution[1], resolution[0]   # config is [width, height]
 
         # --- Load config (robot + cameras) ------------------------------------
@@ -147,34 +156,11 @@ class UR3SmolVLACollect:
         self.robot_ip = self.config["robot"]["ip"]
         self.gripper_port = self.config.get("robot", {}).get("gripper_port", 63352)
 
-        # --- Create / load the LeRobot dataset --------------------------------
-        features = {
-            "observation.state": {
-                "dtype": "float32", "shape": (dt.STATE_DIM,),
-                "names": dt.STATE_NAMES,
-            },
-            "action": {
-                "dtype": "float32", "shape": (dt.ACTION_DIM,),
-                "names": dt.ACTION_NAMES,
-            },
-        }
-        for cam in CAMERAS:
-            features[f"observation.images.{cam}"] = {
-                "dtype": "video", "shape": (h, w, 3),
-                "names": ["height", "width", "channels"],
-            }
-
-        root = Path(root)
-        if root.exists() and any(root.iterdir()):
-            print(f"Resuming existing dataset at {root}")
-            self.dataset = LeRobotDataset(repo_id, root=root)
-        else:
-            print(f"Creating new dataset '{repo_id}' at {root}")
-            self.dataset = LeRobotDataset.create(
-                repo_id=repo_id, fps=CONTROL_HZ, root=root,
-                features=features, use_videos=True,
-                image_writer_threads=4, image_writer_processes=0,
-            )
+        # --- Scan existing raw episodes to find current episode count ---------
+        import glob
+        import os
+        os.makedirs("raw_episodes", exist_ok=True)
+        self.episode_saved = len(glob.glob("raw_episodes/*.pkl"))
 
         # --- Connect robot + gripper ------------------------------------------
         print(f"Connecting to robot at {self.robot_ip}...")
@@ -207,7 +193,7 @@ class UR3SmolVLACollect:
 
         self.recording = False
         self.home_trigger = False
-        self.episode_saved = self.dataset.num_episodes  # episodes already on disk
+        self._buf = []
 
     # ------------------------------------------------------------------ joystick
     def read_joystick(self):
@@ -240,6 +226,8 @@ class UR3SmolVLACollect:
             # Start: begin recording
             start = self.joy.Start
             if start > 0.5 and self.prev_start <= 0.5 and not self.recording:
+                self._buf = []
+                self._ep_start_t = time.time()
                 self.recording = True
                 print(f"\n🔴 RECORDING episode {self.episode_saved} ...")
 
@@ -275,7 +263,7 @@ class UR3SmolVLACollect:
     def collect(self):
         print("\n" + "=" * 60)
         print("SmolVLA DATA COLLECTION")
-        print(f" Dataset: {self.dataset.root}")
+        print(f" Raw Directory: raw_episodes")
         print(f" Task: {self.task!r}")
         print(f" Cameras: {', '.join(CAMERAS)}")
         print(" Start=record  Back=save  Y=discard  X=home  A=grip  B=quit")
@@ -299,14 +287,24 @@ class UR3SmolVLACollect:
                         self._add_frame(prev_frame, prev_frame["tcp"],
                                         prev_frame["grip_w"])
                     if self._pending == "save":
-                        self.dataset.save_episode()
-                        self.episode_saved = self.dataset.num_episodes
-                        print(f"💾 Saved. Total episodes: {self.episode_saved}\n")
+                        import pickle, os, time as _t
+                        os.makedirs("raw_episodes", exist_ok=True)
+                        ep = self.episode_saved
+                        dur = _t.time() - self._ep_start_t          # set when recording starts
+                        fps_actual = len(self._buf) / dur if dur else 0
+                        if fps_actual < 0.8 * CONTROL_HZ:
+                            print(f"⚠️ BAD DEMO {fps_actual:.1f} fps — discarding")
+                        else:
+                            with open(f"raw_episodes/ep_{ep:06d}_{self.task_slug}.pkl", "wb") as fh:
+                                pickle.dump({"task": self.task, "frames": self._buf}, fh)
+                            self.episode_saved += 1
+                            print(f"✓ saved raw ep {ep} ({len(self._buf)} frames, {fps_actual:.1f} fps)")
                     else:
-                        self.dataset.clear_episode_buffer()
                         print("🗑  Discarded episode.\n")
+
                     self.recording = False
                     self._pending = None
+                    self._buf = []
                     prev_frame = None
                     continue
 
@@ -333,26 +331,51 @@ class UR3SmolVLACollect:
                         self.rtde_c.servoL(new_pose, 0.1, 0.1, DT, 0.1, 500)
 
                 # --- data capture --------------------------------------------
+                # frames = self.camera_manager.get_latest()
+                # have_all = all(c in frames for c in CAMERAS)
+                # tcp = np.array(self.rtde_r.getActualTCPPose(), dtype=np.float32)
+                # grip_w = gripper_width(self.gripper_pos)
+
+                # if self.recording and have_all:
+                #     cur = {
+                #         "tcp": tcp,
+                #         "grip_w": grip_w,
+                #         "images": {c: frames[c].copy() for c in CAMERAS},
+                #     }
+                #     if prev_frame is not None:
+                #         # action = body-frame delta that moves prev pose -> this pose
+                #         self._add_frame(prev_frame, cur["tcp"], cur["grip_w"])
+                #     prev_frame = cur
+
+                # # --- live window ---------------------------------------------
+                # # self._show(frames, win)
+                # # if cv2.waitKey(1) & 0xFF == ord('q'):
+                # #     self.running = False
+
+                # time.sleep(max(0, DT - (time.time() - t0)))
+                t_cap0 = time.time()
                 frames = self.camera_manager.get_latest()
                 have_all = all(c in frames for c in CAMERAS)
                 tcp = np.array(self.rtde_r.getActualTCPPose(), dtype=np.float32)
                 grip_w = gripper_width(self.gripper_pos)
+                t_cap = time.time() - t_cap0
 
+                t_add = 0.0
                 if self.recording and have_all:
                     cur = {
-                        "tcp": tcp,
-                        "grip_w": grip_w,
+                        "tcp": tcp, "grip_w": grip_w,
                         "images": {c: frames[c].copy() for c in CAMERAS},
                     }
                     if prev_frame is not None:
-                        # action = body-frame delta that moves prev pose -> this pose
+                        t_add0 = time.time()
                         self._add_frame(prev_frame, cur["tcp"], cur["grip_w"])
+                        t_add = time.time() - t_add0
                     prev_frame = cur
 
-                # --- live window ---------------------------------------------
-                # self._show(frames, win)
-                # if cv2.waitKey(1) & 0xFF == ord('q'):
-                #     self.running = False
+                busy = time.time() - t0
+                if self.recording and busy > 1.5 * DT:
+                    print(f"SLOW: total={busy*1000:6.1f}ms  cap={t_cap*1000:5.1f}ms  "
+                          f"add_frame={t_add*1000:6.1f}ms")
 
                 time.sleep(max(0, DT - (time.time() - t0)))
 
@@ -367,7 +390,7 @@ class UR3SmolVLACollect:
             except Exception:
                 pass
             cv2.destroyAllWindows()
-            print(f"Done. Dataset at: {self.dataset.root}")
+            print("Done. Raw episodes saved in raw_episodes/")
 
     def _add_frame(self, fr, tcp_next, next_grip_w):
         """Add a buffered frame; action is the body-frame delta fr.tcp -> tcp_next."""
@@ -378,7 +401,7 @@ class UR3SmolVLACollect:
             # RealSense gives BGR; LeRobot/SmolVLA expect RGB
             frame[f"observation.images.{c}"] = cv2.cvtColor(fr["images"][c],
                                                             cv2.COLOR_BGR2RGB)
-        self.dataset.add_frame(frame)
+        self._buf.append(frame)
 
     def _show(self, frames, win):
         tiles = []
