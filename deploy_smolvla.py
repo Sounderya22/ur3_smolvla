@@ -64,6 +64,7 @@ import delta_transforms as dt  # SAME convention as training (apply_action lives
 
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from lerobot.policies.factory import make_pre_post_processors
+from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.utils.control_utils import predict_action
 
 # ------------------------------------------------------------------------------
@@ -71,10 +72,13 @@ from lerobot.utils.control_utils import predict_action
 # ------------------------------------------------------------------------------
 CAMERAS = ["wrist", "right"]          # ORDER + names must match the trained features
 CONTROL_HZ = 30
+WARMUP_FRAMES = 30
 DT = 1.0 / CONTROL_HZ
 GRIPPER_STROKE_M = 0.085
 GRIPPER_OPEN_POS = 3
 GRIPPER_CLOSED_POS = 240
+GRIPPER_CLOSE_BELOW = 0.030   # below this width -> commit to closed
+GRIPPER_OPEN_ABOVE  = 0.08   # above this width -> commit to open
 HOME_JOINTS_RAD = [-1.016787354146139, -1.5029990312508126, -1.4058880805969238,
                    -1.7803570232787074, 1.5725922584533691, 0.6078798770904541]
 
@@ -113,6 +117,28 @@ class CameraManager:
             self.threads.append(t)
             t.start()
 
+    # def _camera_thread(self, name, cfg):
+    #     print(f"Starting camera '{name}' ({cfg['serial']})...")
+    #     pipeline = rs.pipeline()
+    #     config = rs.config()
+    #     config.enable_device(str(cfg["serial"]))
+    #     w, h = cfg["resolution"]
+    #     config.enable_stream(rs.stream.color, w, h, rs.format.bgr8, cfg["fps"])
+    #     try:
+    #         pipeline.start(config)
+    #         while self.running:
+    #             frames = pipeline.wait_for_frames(timeout_ms=1000)
+    #             color = frames.get_color_frame()
+    #             if color:
+    #                 self.frames[name] = np.asanyarray(color.get_data())
+    #     except Exception as e:
+    #         print(f"Error in '{name}' camera thread: {e}")
+    #     finally:
+    #         try:
+    #             pipeline.stop()
+    #         except Exception:
+    #             pass
+
     def _camera_thread(self, name, cfg):
         print(f"Starting camera '{name}' ({cfg['serial']})...")
         pipeline = rs.pipeline()
@@ -121,7 +147,18 @@ class CameraManager:
         w, h = cfg["resolution"]
         config.enable_stream(rs.stream.color, w, h, rs.format.bgr8, cfg["fps"])
         try:
-            pipeline.start(config)
+            profile = pipeline.start(config)
+            # Match collection: AE on, and don't let it drop brightness to hold fps.
+            sensor = profile.get_device().first_color_sensor()
+            try:
+                sensor.set_option(rs.option.enable_auto_exposure, 1)
+                sensor.set_option(rs.option.auto_exposure_priority, 0)
+            except Exception as e:
+                print(f"  ({name}) could not set AE options: {e}")
+            # Discard warmup frames so AE/AWB converge BEFORE the policy sees anything.
+            for _ in range(WARMUP_FRAMES):
+                pipeline.wait_for_frames(timeout_ms=1000)
+            print(f"  ({name}) auto-exposure warmed up.")
             while self.running:
                 frames = pipeline.wait_for_frames(timeout_ms=1000)
                 color = frames.get_color_frame()
@@ -186,7 +223,16 @@ class UR3SmolVLADeploy:
             pretrained_path=policy_path,
             preprocessor_overrides={"device_processor": {"device": self.device}},
         )
-        print("Policy + processors loaded.")
+        # Do not override stats: use whatever is stored in the checkpoint.
+        print("Policy + processors loaded (checkpoint stats, no override).")
+
+        for i, step in enumerate(self.postprocessor.steps):
+            print(f"Step {i}: {type(step).__name__}")
+            if hasattr(step, "stats") and step.stats is not None:
+                if "action" in step.stats:
+                    print("  action mean:", step.stats["action"].get("mean"))
+                    print("  action std :", step.stats["action"].get("std"))
+                    # print("  action std[:3]:", step.stats["action"].get("std")[:3])
 
         # --- robot + gripper --------------------------------------------------
         print(f"Connecting to robot at {self.robot_ip} ...")
@@ -198,10 +244,12 @@ class UR3SmolVLADeploy:
         self.gripper.activate()
         self.gripper_pos = GRIPPER_OPEN_POS
         self.gripper.move(self.gripper_pos, 255, 255)
+        self.gw_history = []
         print("Gripper connected.")
 
         self.camera_manager = CameraManager(self.config["cameras"], CAMERAS)
         self.running = True
+        self.dry_run = False
 
     # ----------------------------------------------------------------- helpers
     def _build_observation(self, frames, tcp):
@@ -217,6 +265,12 @@ class UR3SmolVLADeploy:
             # RealSense gives BGR; training stored RGB.
             obs[f"observation.images.{cam}"] = cv2.cvtColor(
                 frames[cam], cv2.COLOR_BGR2RGB)
+        if not getattr(self, "_dumped", False):
+            for cam in CAMERAS:
+                bgr = cv2.cvtColor(obs[f"observation.images.{cam}"], cv2.COLOR_RGB2BGR)
+                cv2.imwrite(f"live_{cam}.png", bgr)
+            print("LIVE state:", np.round(obs["observation.state"], 5))
+            self._dumped = True
         return obs
 
     def _clip_pose(self, tcp_next):
@@ -232,6 +286,7 @@ class UR3SmolVLADeploy:
         print("SmolVLA DEPLOYMENT")
         print(f" Task: {self.task!r}")
         print(f" Cameras: {', '.join(CAMERAS)}   Device: {self.device}")
+        print(f" n_action_steps: {self.policy.config.n_action_steps}")
         print(" Homing, then policy takes over. Ctrl-C to abort.")
         print("=" * 60 + "\n")
 
@@ -258,11 +313,14 @@ class UR3SmolVLADeploy:
                 tcp = np.array(self.rtde_r.getActualTCPPose(), dtype=np.float64)
 
                 obs = self._build_observation(frames, tcp)
-                action = predict_action(
-                    obs, self.policy, self.torch_device,
-                    self.preprocessor, self.postprocessor,
-                    use_amp=False, task=self.task,
-                )
+                with torch.inference_mode():
+                    prepared_obs = prepare_observation_for_inference(obs, self.torch_device, self.task)
+                    preprocessed_obs = self.preprocessor(prepared_obs)
+                    action = self.policy.select_action(preprocessed_obs)
+                    print("before postprocess:", action)
+                    action = self.postprocessor(action)
+                    print("after  postprocess:", action)
+                    print("after min/max:", action.min().item(), action.max().item())
                 action = action.cpu().numpy().reshape(-1).astype(np.float64)  # (10,)
 
                 tcp_next, gw = dt.apply_action(tcp, action)
@@ -272,13 +330,35 @@ class UR3SmolVLADeploy:
                 dist = float(np.linalg.norm(step))
                 if dist > MAX_STEP_M:
                     tcp_next[:3] = tcp[:3] + step / dist * MAX_STEP_M
+
+                pre_clip = tcp_next.copy()
                 tcp_next = self._clip_pose(tcp_next)
+                clip_mag = np.linalg.norm(pre_clip[:3] - tcp_next[:3])
+                # print(f"|dpos|={np.linalg.norm(action[:3])*1000:6.2f}mm  "
+                #       f"clip={clip_mag*1000:6.2f}mm  dt={time.time()-t0:6.3f}s")
+                if not getattr(self, "dry_run", False):
+                    self.rtde_c.servoL(list(tcp_next), 0.1, 0.1, DT, 0.1, 500)
+                    # tcp_next = self._clip_pose(tcp_next)
 
-                self.rtde_c.servoL(list(tcp_next), 0.1, 0.1, DT, 0.1, 500)
+                # self.rtde_c.servoL(list(tcp_next), 0.1, 0.1, DT, 0.1, 500)
 
-                # --- gripper: binarize the predicted width (training was bang-bang) ---
-                target_pos = (GRIPPER_CLOSED_POS
-                              if gw < self.gripper_threshold else GRIPPER_OPEN_POS)
+                # --- gripper: hysteresis (Schmitt trigger) + moving average to kill chatter ---
+                # Deadband around the ~0.045 m mean: only commit on a confident
+                # prediction; hold state inside the band so noise can't flip it.
+                self.gw_history.append(gw)
+                if len(self.gw_history) > 8:  # 8-step moving average window to smooth out predictions
+                    self.gw_history.pop(0)
+                gw_filtered = sum(self.gw_history) / len(self.gw_history)
+
+                if gw_filtered < GRIPPER_CLOSE_BELOW:                 # confidently closed
+                    target_pos = GRIPPER_CLOSED_POS
+                elif gw_filtered > GRIPPER_OPEN_ABOVE:                # confidently open
+                    target_pos = GRIPPER_OPEN_POS
+                else:                                        # dead zone -> hold
+                    target_pos = self.gripper_pos
+                
+                # print(f"Gripper: raw_pred={gw:.4f}m, filtered={gw_filtered:.4f}m, target_pos={target_pos} (current_pos={self.gripper_pos})")
+
                 if target_pos != self.gripper_pos:
                     self.gripper_pos = target_pos
                     self.gripper.move(self.gripper_pos, 255, 255)
