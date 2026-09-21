@@ -23,48 +23,6 @@ GitHub: [Sounderya22/ur3_smolvla](https://github.com/Sounderya22/ur3_smolvla).
 | `observation.state` | 10 | base-frame TCP `[x,y,z]` + 6D rotation (first two columns of \(R\)) + gripper width (m) |
 | `action` | 10 | **body-frame** delta `[dpx,dpy,dpz]` + 6D relative rotation + **absolute** gripper width (m) |
 
-Cameras (order and names must match training):
-
-- `observation.images.wrist`
-- `observation.images.right`
-
-Resolution **640×480**, 30 Hz. Sim mapping in `ur3-vla`: `camera_2_wrist` → `wrist`, `camera_1_env` → `right`.
-
-Raw episode pickle (written by collection or by `ur3-vla` `export_sim_to_raw.py`):
-
-```text
-{"task": str, "frames": [{observation.state, action, observation.images.wrist, observation.images.right}, ...]}
-```
-
----
-
-## Hardware and config
-
-`config.yaml` (not all of this is committed as secrets-safe — treat IPs/serials as lab-local):
-
-- UR3e over RTDE (`robot.ip`, gripper port `63352`)
-- RealSense serials: `right`, `left`, `wrist` (only **wrist** and **right** are recorded / used at deploy)
-- `workspace_bounds` — every `servoL` target is clipped here
-
-Also needs helpers from `~/cam_planner_ws` (`robotiq_gripper.py`, `xbox/`). Scripts add that path automatically.
-
-Home joints match `ur3-vla` / the Isaac Lab env.
-
----
-
-## Setup
-
-```bash
-cd ~/ur3_smolvla
-```
-
-| Work | Conda env |
-|------|-----------|
-| Collect, Xbox teleop, build LeRobot, inspect/verify | `pi0` |
-| Closed-loop SmolVLA | `smolvla_deploy` (lerobot 0.4.4 + RTDE + RealSense) |
-
-Datasets and checkpoints stay **out of git** (`lerobot_data/`, `outputs/`, `*.ckpt`). Push datasets to the Hugging Face Hub.
-
 ---
 
 ## Collect real demos
@@ -141,7 +99,7 @@ python verify_dataset.py --root lerobot_data/mug_smolvla_dataset_v2_built
 
 ## Deploy SmolVLA
 
-E-stop ready. The script homes with `moveJ`, clips every pose to `workspace_bounds`, and clamps per-step translation.
+The script homes with `moveJ`, clips every pose to `workspace_bounds`, and clamps per-step translation.
 
 ```bash
 conda activate smolvla_deploy
@@ -150,14 +108,7 @@ python deploy_smolvla.py \
   --task "Pick the yellow mug and place it on the plate"
 ```
 
-`--policy-path` is a Hugging Face repo id or a local checkpoint dir. The task string must be one the policy was trained on, e.g.:
-
-- `Pick the yellow mug and place it on the plate`
-- `Pick the green mug and place it on the plate`
-- `Pick the brush with the black handle and sweep`
-- `Pick the brush with the blue handle and sweep`
-
-Ctrl-C (or e-stop) aborts.
+`--policy-path` is a Hugging Face repo id or a local checkpoint dir. The task string must be one the policy was trained on.
 
 If live deltas look tiny vs training, dump the dataset’s home frame and compare to the live home:
 
